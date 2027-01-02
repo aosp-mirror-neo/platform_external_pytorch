@@ -8,7 +8,7 @@
 import contextlib
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from typing import Any, TypeAlias
+from typing import Any, TYPE_CHECKING, TypeAlias
 
 import torch
 import torch.utils._pytree as pytree
@@ -26,6 +26,10 @@ from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.fx import GraphModule
 from torch.fx.experimental.proxy_tensor import ProxyTorchDispatchMode, track_tensor_tree
 from torch.utils.checkpoint import _CachedTorchDispatchMode, _CachingTorchDispatchMode
+
+
+if TYPE_CHECKING:
+    from torch._functorch.aot_autograd import AOTConfig
 
 
 # Proxy the HOP instead of inlining into it
@@ -359,6 +363,58 @@ def _run_fw_on_local_fake_inputs(
     return fw_inputs, example_grads
 
 
+def _prepare_fw_with_masks_through_interpreter(
+    fw_gm: torch.fx.GraphModule,
+) -> Callable[..., Any]:
+    def fw_with_masks(*args: Any) -> tuple[tuple[Any], list[bool]]:
+        # The Interpreter here is required to propagate metadata
+        # from the dynamo graph body to the local_map graph body.
+        # This is required for fx_traceback.annotate for work.
+        fw_out = torch.fx.Interpreter(fw_gm).run(*args)
+        if not isinstance(fw_out, tuple):
+            raise AssertionError("Dynamo traced submodule should return tuple")
+        return fw_out, [
+            bool(isinstance(ret, torch.Tensor) and ret.requires_grad) for ret in fw_out
+        ]
+
+    return fw_with_masks
+
+
+def _make_joint_fn(
+    fw_gm: GraphModule,
+    num_fw_inputs: int,
+    dummy_aot_config: "AOTConfig",
+) -> Callable[..., Any]:
+    """
+    Returns the function that make_fx traces into the joint graph: it runs
+    fw_gm and its backward, and returns the gradients first, then the outputs.
+    """
+    from torch._functorch.aot_autograd import create_joint
+
+    def joint_f(
+        *primals_and_tangents: list[torch.Tensor],
+    ) -> Any:
+        primals = primals_and_tangents[:num_fw_inputs]
+        tangents = primals_and_tangents[num_fw_inputs:]
+
+        fw_outs, grads = create_joint(
+            _prepare_fw_with_masks_through_interpreter(fw_gm),
+            aot_config=dummy_aot_config,
+        )(primals, tangents)
+        from torch.fx.experimental.symbolic_shapes import has_free_unbacked_symbols
+
+        if has_free_unbacked_symbols((*fw_outs, *grads)):
+            raise AssertionError(
+                "Unbacked symints leaking outside of the joint graph is not yet supported."
+            )
+
+        maybe_clone = clone_outputs_aliasing_inputs(primals_and_tangents)
+        # put grads first to work with existing hop utils
+        return pytree.tree_map(maybe_clone, (*grads, *fw_outs))
+
+    return joint_f
+
+
 def create_hop_fw_bw(
     fw_gm: GraphModule,
     *_args: Any,
@@ -369,7 +425,7 @@ def create_hop_fw_bw(
     # Keeping these imports here
     # Avoid circular dependencies once we upstream with dynamo frontend
     from torch._dispatch.python import suspend_functionalization
-    from torch._functorch.aot_autograd import AOTConfig, create_joint
+    from torch._functorch.aot_autograd import AOTConfig
     from torch._subclasses.functional_tensor import disable_functional_mode
     from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing, make_fx
 
@@ -404,44 +460,7 @@ def create_hop_fw_bw(
             num_fw_inputs = len(fw_inputs)
             num_fw_outputs = len(example_grads)
 
-        def joint_f(
-            *primals_and_tangents: list[torch.Tensor],
-        ) -> Any:
-            primals = primals_and_tangents[:num_fw_inputs]
-            tangents = primals_and_tangents[num_fw_inputs:]
-
-            def prepare_fw_with_masks(
-                fw_gm: torch.fx.GraphModule,
-            ) -> Callable[..., Any]:
-                def fw_with_masks(*args: Any) -> tuple[tuple[Any], list[bool]]:
-                    # The Interpreter here is required to propagate metadata
-                    # from the dynamo graph body to the local_map graph body.
-                    # This is required for fx_traceback.annotate for work.
-                    fw_out = torch.fx.Interpreter(fw_gm).run(*args)
-                    if not isinstance(fw_out, tuple):
-                        raise AssertionError(
-                            "Dynamo traced submodule should return tuple"
-                        )
-                    return fw_out, [
-                        bool(isinstance(ret, torch.Tensor) and ret.requires_grad)
-                        for ret in fw_out
-                    ]
-
-                return fw_with_masks
-
-            fw_outs, grads = create_joint(
-                prepare_fw_with_masks(fw_gm), aot_config=dummy_aot_config
-            )(primals, tangents)
-            from torch.fx.experimental.symbolic_shapes import has_free_unbacked_symbols
-
-            if has_free_unbacked_symbols((*fw_outs, *grads)):
-                raise AssertionError(
-                    "Unbacked symints leaking outside of the joint graph is not yet supported."
-                )
-
-            maybe_clone = clone_outputs_aliasing_inputs(primals_and_tangents)
-            # put grads first to work with existing hop utils
-            return pytree.tree_map(maybe_clone, (*grads, *fw_outs))
+        joint_f = _make_joint_fn(fw_gm, num_fw_inputs, dummy_aot_config)
 
         filtered_grads_idx = set()
         for i, example_grad in enumerate(example_grads):
