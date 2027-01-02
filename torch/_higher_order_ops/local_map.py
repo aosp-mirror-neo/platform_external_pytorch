@@ -204,6 +204,161 @@ redirect_to_mode(local_map_hop, _CachingTorchDispatchMode)
 redirect_to_mode(local_map_hop, _CachedTorchDispatchMode)
 
 
+def _set_partitioned_graph_meta(
+    new_fw_gm: GraphModule,
+    new_bw_gm: GraphModule,
+    local_map_kwargs: dict[str, Any],
+    filtered_grads_idx: set[int],
+) -> None:
+    # Fix tags because min-cut does not respect fw/bw boundary, breaking
+    # default partitioner's assumptions.
+    for node in new_fw_gm.graph.nodes:
+        node.meta["partitioner_tag"] = "is_forward"
+        node.meta.pop("autograd_backward", None)
+    for node in new_bw_gm.graph.nodes:
+        node.meta["partitioner_tag"] = "is_backward"
+        node.meta["autograd_backward"] = True
+
+    # Propagate meta onto fw/bw graphs, later will be set on proxied nodes
+    new_fw_gm.meta["local_map_kwargs"] = local_map_kwargs
+    new_bw_gm.meta["local_map_kwargs"] = {**local_map_kwargs}
+    # Okay because Autoparallel assumes same sharding between param and grads
+    new_bw_gm.meta["local_map_kwargs"]["in_placements"] = tuple(
+        [local_map_kwargs["out_placements"][i] for i in filtered_grads_idx]
+    )
+    new_bw_gm.meta["local_map_kwargs"]["out_placements"] = local_map_kwargs[
+        "in_placements"
+    ]
+
+
+def _validate_partitioned_graphs(
+    new_fw_gm: GraphModule,
+    new_bw_gm: GraphModule,
+    num_fw_outputs: int,
+    primals_and_tangents: list[Any],
+) -> int:
+    """
+    Checks the partitioned graphs against their local_map placements and
+    returns the number of activations the forward saves for the backward.
+    """
+    # Validate Forward
+    fw_kwargs = new_fw_gm.meta["local_map_kwargs"]
+    expected_fw_inputs = len(fw_kwargs["in_placements"])
+    expected_fw_outputs = len(fw_kwargs["out_placements"])
+    actual_fw_inputs = len(new_fw_gm.graph.find_nodes(op="placeholder"))
+    actual_fw_outputs = num_fw_outputs
+    if expected_fw_inputs != actual_fw_inputs:
+        raise AssertionError(
+            f"expected_fw_inputs ({expected_fw_inputs}) != actual_fw_inputs ({actual_fw_inputs})"
+        )
+    if expected_fw_outputs != actual_fw_outputs:
+        raise AssertionError(
+            f"expected_fw_outputs ({expected_fw_outputs}) != actual_fw_outputs ({actual_fw_outputs})"
+        )
+
+    # Validate Activations
+    if len(new_fw_gm.graph.find_nodes(op="output")) != 1:
+        raise AssertionError(
+            f"Expected exactly 1 output node, got {len(new_fw_gm.graph.find_nodes(op='output'))}"
+        )
+    num_activations = (
+        len(new_fw_gm.graph.find_nodes(op="output")[0].args[0]) - num_fw_outputs
+    )
+    # tensors first, then symints
+    if num_activations < 0:
+        raise AssertionError(f"num_activations must be >= 0, got {num_activations}")
+
+    # Validate Backward
+    bw_kwargs = new_bw_gm.meta["local_map_kwargs"]
+    expected_bw_inputs = len(bw_kwargs["in_placements"])
+    expected_bw_outputs = len(bw_kwargs["out_placements"])
+    actual_bw_inputs = (
+        len(new_bw_gm.graph.find_nodes(op="placeholder")) - num_activations
+    )
+    if actual_bw_inputs <= 0:
+        raise AssertionError(f"actual_bw_inputs must be > 0, got {actual_bw_inputs}")
+    if expected_fw_inputs + expected_bw_inputs != len(primals_and_tangents):
+        raise AssertionError(
+            f"expected_fw_inputs ({expected_fw_inputs}) + expected_bw_inputs ({expected_bw_inputs}) "
+            f"!= primals_and_tangents length ({len(primals_and_tangents)})"
+        )
+    if actual_fw_inputs + actual_bw_inputs != len(primals_and_tangents):
+        raise AssertionError(
+            f"actual_fw_inputs ({actual_fw_inputs}) + actual_bw_inputs ({actual_bw_inputs}) "
+            f"!= primals_and_tangents length ({len(primals_and_tangents)})"
+        )
+    if len(new_bw_gm.graph.find_nodes(op="output")) != 1:
+        raise AssertionError(
+            f"Expected exactly 1 bw output node, got {len(new_bw_gm.graph.find_nodes(op='output'))}"
+        )
+    actual_bw_outputs = len(new_bw_gm.graph.find_nodes(op="output")[0].args[0])
+    if expected_bw_inputs != actual_bw_inputs:
+        raise AssertionError(
+            f"expected_bw_inputs ({expected_bw_inputs}) != actual_bw_inputs ({actual_bw_inputs})"
+        )
+    if expected_bw_outputs != actual_bw_outputs:
+        raise AssertionError(
+            f"expected_bw_outputs ({expected_bw_outputs}) != actual_bw_outputs ({actual_bw_outputs})"
+        )
+
+    return num_activations
+
+
+def _run_fw_on_local_fake_inputs(
+    fw_gm: GraphModule,
+    _args: tuple[Any, ...],
+    local_map_kwargs: dict[str, Any],
+) -> tuple[GraphArg, Any]:
+    """
+    Runs the forward on fake inputs with local shapes, returns those inputs and
+    example gradients made from the outputs.
+    """
+    from torch._guards import detect_fake_mode
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    # If someone runs this hop under the default compiler backend ("eager")
+    # Then this path will be run with the actual user inputs. We convert them
+    # to fake tensors in order to not perform any actual compute.
+
+    fake_mode = detect_fake_mode(_args)
+    if fake_mode is None:
+        fake_mode = FakeTensorMode(allow_non_fake_inputs=True)
+
+    with fake_mode:
+        fw_inputs = redistribute_fw_inputs(
+            _args,
+            local_map_kwargs["in_placements"],
+            local_map_kwargs["device_mesh"],
+        )
+        if len(fw_inputs) != len(local_map_kwargs["in_placements"]):
+            raise AssertionError(
+                f"fw_inputs length ({len(fw_inputs)}) != "
+                f"in_placements length ({len(local_map_kwargs['in_placements'])})"
+            )
+
+    if not all(
+        (is_fake_tensor(t) or isinstance(t, (int, torch.SymInt))) for t in fw_inputs
+    ):
+        raise AssertionError(f"Unexpected element in {fw_inputs=}")
+
+    ctx = (
+        fake_mode.shape_env.ignore_fresh_unbacked_symbols
+        if fake_mode.shape_env is not None
+        else contextlib.nullcontext
+    )
+    with ctx():
+        fw_outs = fw_gm(*fw_inputs)
+
+    example_grads = pytree.tree_map(
+        _new_tensor,
+        fw_outs,
+    )
+    if not isinstance(example_grads, (list, tuple)):
+        example_grads = [example_grads]
+
+    return fw_inputs, example_grads
+
+
 def create_hop_fw_bw(
     fw_gm: GraphModule,
     *_args: Any,
@@ -215,8 +370,6 @@ def create_hop_fw_bw(
     # Avoid circular dependencies once we upstream with dynamo frontend
     from torch._dispatch.python import suspend_functionalization
     from torch._functorch.aot_autograd import AOTConfig, create_joint
-    from torch._guards import detect_fake_mode
-    from torch._subclasses.fake_tensor import FakeTensorMode
     from torch._subclasses.functional_tensor import disable_functional_mode
     from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing, make_fx
 
@@ -244,46 +397,9 @@ def create_hop_fw_bw(
 
     with suspend_functionalization(), disable_functional_mode():
         with disable_proxy_modes_tracing():
-            # If someone runs this hop under the default compiler backend ("eager")
-            # Then this path will be run with the actual user inputs. We convert them
-            # to fake tensors in order to not perform any actual compute.
-
-            fake_mode = detect_fake_mode(_args)
-            if fake_mode is None:
-                fake_mode = FakeTensorMode(allow_non_fake_inputs=True)
-
-            with fake_mode:
-                fw_inputs = redistribute_fw_inputs(
-                    _args,
-                    local_map_kwargs["in_placements"],
-                    local_map_kwargs["device_mesh"],
-                )
-                if len(fw_inputs) != len(local_map_kwargs["in_placements"]):
-                    raise AssertionError(
-                        f"fw_inputs length ({len(fw_inputs)}) != "
-                        f"in_placements length ({len(local_map_kwargs['in_placements'])})"
-                    )
-
-            if not all(
-                (is_fake_tensor(t) or isinstance(t, (int, torch.SymInt)))
-                for t in fw_inputs
-            ):
-                raise AssertionError(f"Unexpected element in {fw_inputs=}")
-
-            ctx = (
-                fake_mode.shape_env.ignore_fresh_unbacked_symbols
-                if fake_mode.shape_env is not None
-                else contextlib.nullcontext
+            fw_inputs, example_grads = _run_fw_on_local_fake_inputs(
+                fw_gm, _args, local_map_kwargs
             )
-            with ctx():
-                fw_outs = fw_gm(*fw_inputs)
-
-            example_grads = pytree.tree_map(
-                _new_tensor,
-                fw_outs,
-            )
-            if not isinstance(example_grads, (list, tuple)):
-                example_grads = [example_grads]
 
             num_fw_inputs = len(fw_inputs)
             num_fw_outputs = len(example_grads)
@@ -366,87 +482,12 @@ def create_hop_fw_bw(
                 static_lifetime_input_indices=[],
             )
 
-        # Fix tags because min-cut does not respect fw/bw boundary, breaking
-        # default partitioner's assumptions.
-        for node in new_fw_gm.graph.nodes:
-            node.meta["partitioner_tag"] = "is_forward"
-            node.meta.pop("autograd_backward", None)
-        for node in new_bw_gm.graph.nodes:
-            node.meta["partitioner_tag"] = "is_backward"
-            node.meta["autograd_backward"] = True
-
-        # Propagate meta onto fw/bw graphs, later will be set on proxied nodes
-        new_fw_gm.meta["local_map_kwargs"] = local_map_kwargs
-        new_bw_gm.meta["local_map_kwargs"] = {**local_map_kwargs}
-        # Okay because Autoparallel assumes same sharding between param and grads
-        new_bw_gm.meta["local_map_kwargs"]["in_placements"] = tuple(
-            [local_map_kwargs["out_placements"][i] for i in filtered_grads_idx]
+        _set_partitioned_graph_meta(
+            new_fw_gm, new_bw_gm, local_map_kwargs, filtered_grads_idx
         )
-        new_bw_gm.meta["local_map_kwargs"]["out_placements"] = local_map_kwargs[
-            "in_placements"
-        ]
-
-        # Validate Forward
-        fw_kwargs = new_fw_gm.meta["local_map_kwargs"]
-        expected_fw_inputs = len(fw_kwargs["in_placements"])
-        expected_fw_outputs = len(fw_kwargs["out_placements"])
-        actual_fw_inputs = len(new_fw_gm.graph.find_nodes(op="placeholder"))
-        actual_fw_outputs = num_fw_outputs
-        if expected_fw_inputs != actual_fw_inputs:
-            raise AssertionError(
-                f"expected_fw_inputs ({expected_fw_inputs}) != actual_fw_inputs ({actual_fw_inputs})"
-            )
-        if expected_fw_outputs != actual_fw_outputs:
-            raise AssertionError(
-                f"expected_fw_outputs ({expected_fw_outputs}) != actual_fw_outputs ({actual_fw_outputs})"
-            )
-
-        # Validate Activations
-        if len(new_fw_gm.graph.find_nodes(op="output")) != 1:
-            raise AssertionError(
-                f"Expected exactly 1 output node, got {len(new_fw_gm.graph.find_nodes(op='output'))}"
-            )
-        num_activations = (
-            len(new_fw_gm.graph.find_nodes(op="output")[0].args[0]) - num_fw_outputs
+        num_activations = _validate_partitioned_graphs(
+            new_fw_gm, new_bw_gm, num_fw_outputs, primals_and_tangents
         )
-        # tensors first, then symints
-        if num_activations < 0:
-            raise AssertionError(f"num_activations must be >= 0, got {num_activations}")
-
-        # Validate Backward
-        bw_kwargs = new_bw_gm.meta["local_map_kwargs"]
-        expected_bw_inputs = len(bw_kwargs["in_placements"])
-        expected_bw_outputs = len(bw_kwargs["out_placements"])
-        actual_bw_inputs = (
-            len(new_bw_gm.graph.find_nodes(op="placeholder")) - num_activations
-        )
-        if actual_bw_inputs <= 0:
-            raise AssertionError(
-                f"actual_bw_inputs must be > 0, got {actual_bw_inputs}"
-            )
-        if expected_fw_inputs + expected_bw_inputs != len(primals_and_tangents):
-            raise AssertionError(
-                f"expected_fw_inputs ({expected_fw_inputs}) + expected_bw_inputs ({expected_bw_inputs}) "
-                f"!= primals_and_tangents length ({len(primals_and_tangents)})"
-            )
-        if actual_fw_inputs + actual_bw_inputs != len(primals_and_tangents):
-            raise AssertionError(
-                f"actual_fw_inputs ({actual_fw_inputs}) + actual_bw_inputs ({actual_bw_inputs}) "
-                f"!= primals_and_tangents length ({len(primals_and_tangents)})"
-            )
-        if len(new_bw_gm.graph.find_nodes(op="output")) != 1:
-            raise AssertionError(
-                f"Expected exactly 1 bw output node, got {len(new_bw_gm.graph.find_nodes(op='output'))}"
-            )
-        actual_bw_outputs = len(new_bw_gm.graph.find_nodes(op="output")[0].args[0])
-        if expected_bw_inputs != actual_bw_inputs:
-            raise AssertionError(
-                f"expected_bw_inputs ({expected_bw_inputs}) != actual_bw_inputs ({actual_bw_inputs})"
-            )
-        if expected_bw_outputs != actual_bw_outputs:
-            raise AssertionError(
-                f"expected_bw_outputs ({expected_bw_outputs}) != actual_bw_outputs ({actual_bw_outputs})"
-            )
 
         new_fw_gm.meta["num_activations"] = num_activations
         new_fw_gm.meta["is_backward"] = False
