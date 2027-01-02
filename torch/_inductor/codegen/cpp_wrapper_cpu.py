@@ -497,6 +497,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
         self.tmp_tensor_id = count()  # for tmp tensor local variable declarations
         self.arg_var_id = count()
         self._aot_output: str | None = None
+        self.calls_proxy_executor = False
         # Defined kernels drive member declarations; called kernels drive
         # `call_<k>` emission. A kernel may be defined without being called.
         self._cpu_triton_kernel_names: OrderedSet[str] = OrderedSet()
@@ -1646,6 +1647,12 @@ class CppWrapperCpu(PythonWrapperCodegen):
             )
             if config.aot_inductor.cudagraphs:
                 self.prefix.writeline("this->cudagraphs_ = true;")
+            const_wrapper = V.graph.const_module and V.graph.const_module.wrapper_code
+            if (
+                isinstance(const_wrapper, CppWrapperCpu)
+                and const_wrapper.calls_proxy_executor
+            ):
+                self.prefix.writeline("this->const_run_calls_proxy_executor_ = true;")
 
         self.prefix.writeline("}")
 
@@ -4636,6 +4643,7 @@ if (!custom_op_wrapper) {
 
         extern_kernel_node_index = len(V.extern_kernel_nodes) - 1
         enable_kernel_profile = kernel_profile_enabled()
+        self.calls_proxy_executor = True
         if enable_kernel_profile:
             self.writeline(EnterKernelProfileScopeLine(self))
             self.write_record_function_handle(str(op_overload))

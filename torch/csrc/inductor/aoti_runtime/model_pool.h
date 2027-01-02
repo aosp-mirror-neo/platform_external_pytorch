@@ -159,6 +159,15 @@ class ModelPool {
     return ModelLease(*this, get_available_entry(stream));
   }
 
+  // Waits until no run's device work is in flight. The caller must keep runs
+  // from checking out models meanwhile. Throws if a run failed.
+  void wait_for_in_flight_runs() {
+    std::unique_lock lk(models_mutex_);
+    while (ModelEntry* entry = oldest(ModelState::kInFlight)) {
+      wait_for_run(*entry, lk);
+    }
+  }
+
   // Waits for the requested instance rather than picking another free one.
   [[nodiscard]] ModelLease checkout_model(size_t index) {
     std::unique_lock lk(models_mutex_);
@@ -410,20 +419,25 @@ class ModelPool {
     }
     // Let's make the schedule simple first. We always wait on the oldest
     // in-flight model to be complete.
-    ModelEntry* entry = oldest(ModelState::kInFlight);
-    transition(*entry, ModelState::kInFlight, ModelState::kHeld);
+    wait_for_run(*oldest(ModelState::kInFlight), lk);
+  }
+
+  // Claims an in-flight model, waits for its run with the lock released, and
+  // makes it available. Throws if that run failed.
+  void wait_for_run(ModelEntry& entry, std::unique_lock<std::mutex>& lk) {
+    transition(entry, ModelState::kInFlight, ModelState::kHeld);
     lk.unlock();
     try {
-      entry->model->wait_for_completion();
+      entry.model->wait_for_completion();
     } catch (...) {
       lk.lock();
-      entry->stream = nullptr;
-      transition(*entry, ModelState::kHeld, ModelState::kAvailable);
+      entry.stream = nullptr;
+      transition(entry, ModelState::kHeld, ModelState::kAvailable);
       model_state_changed_.notify_all();
       throw;
     }
     lk.lock();
-    transition(*entry, ModelState::kHeld, ModelState::kAvailable);
+    transition(entry, ModelState::kHeld, ModelState::kAvailable);
     model_state_changed_.notify_all();
   }
 
