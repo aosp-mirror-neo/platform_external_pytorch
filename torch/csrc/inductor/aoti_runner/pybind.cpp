@@ -309,7 +309,20 @@ void initAOTIRunnerBindings(PyObject* module) {
             reinterpret_cast<AtenTensorHandle*>(raw_handles.data()),
             raw_handles.size());
       });
+  // A new reference to the handle's tensor; the caller keeps the handle.
+  m.def("alloc_tensor_by_borrowing_from_void_ptr", [](void* raw_handle) {
+    return *torch::aot_inductor::tensor_handle_to_tensor_pointer(
+        reinterpret_cast<AtenTensorHandle>(raw_handle));
+  });
   m.def("alloc_tensor_by_stealing_from_void_ptr", [](void* raw_handle) {
+    if (PyErr_WarnEx(
+            PyExc_DeprecationWarning,
+            "torch._C._aoti.alloc_tensor_by_stealing_from_void_ptr borrows the "
+            "handle rather than stealing it: the caller still has to delete "
+            "it. Use alloc_tensor_by_borrowing_from_void_ptr instead.",
+            1) < 0) {
+      throw py::error_already_set();
+    }
     return *torch::aot_inductor::tensor_handle_to_tensor_pointer(
         reinterpret_cast<AtenTensorHandle>(raw_handle));
   });

@@ -3,6 +3,7 @@
 import os
 import sys
 import unittest
+import warnings
 
 import torch
 from torch._inductor import config
@@ -267,6 +268,47 @@ class TestCppWrapperCustomOps(InductorTestCase):
             self.assertIn("custom_op_wrapper", code)
             self.assertIn("PyList_GET_ITEM", code)
             self.assertNotIn(".callBoxed(", code)
+
+    def test_alloc_tensor_from_void_ptr_borrows_handle(self):
+        t = torch.zeros(4)
+        handle = torch._C._aoti.unsafe_alloc_void_ptr_from_tensor(t)
+        self.assertEqual(t._use_count(), 2)
+        # Despite its name, the singular helper borrows.
+        with self.assertWarnsRegex(DeprecationWarning, "borrows the handle"):
+            borrowed = torch._C._aoti.alloc_tensor_by_stealing_from_void_ptr(handle)
+        self.assertEqual(borrowed.data_ptr(), t.data_ptr())
+        del borrowed
+        self.assertEqual(t._use_count(), 2)
+        borrowed = torch._C._aoti.alloc_tensor_by_borrowing_from_void_ptr(handle)
+        self.assertEqual(borrowed.data_ptr(), t.data_ptr())
+        del borrowed
+        self.assertEqual(t._use_count(), 2)
+        # The plural helper does steal, which frees the handle.
+        torch._C._aoti.alloc_tensors_by_stealing_from_void_ptrs([handle])
+        self.assertEqual(t._use_count(), 1)
+
+    @unittest.skipIf(not HAS_CPU, "requires CPU")
+    @config.patch(cpp_wrapper=True, implicit_fallbacks=True)
+    def test_cpp_wrapper_custom_op_wrapper_borrows_inputs(self):
+        # The generated code keeps owning the handles it passes to the Python
+        # custom_op_wrapper fallback, which therefore must borrow them.
+        with torch.library._scoped_library("mylib_borrow", "FRAGMENT") as m:
+            m.define("borrow(Tensor x) -> Tensor?[]")
+            m.impl("borrow", lambda x: [x + 1], "CPU")
+            m.impl("borrow", lambda x: [torch.empty_like(x)], "Meta")
+
+            def fn(x):
+                (y,) = torch.ops.mylib_borrow.borrow.default(x)
+                return y * 2
+
+            x = torch.randn(4)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                out, code = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+            self.assertEqual(out, fn(x))
+            self.assertIn("custom_op_wrapper", "\n".join(code))
+            messages = [str(w.message) for w in caught]
+            self.assertFalse([m for m in messages if "borrows the handle" in m])
 
     @unittest.skipIf(not HAS_CPU, "requires CPU")
     @unittest.skipUnless(

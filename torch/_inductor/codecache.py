@@ -4230,7 +4230,7 @@ def custom_op_wrapper(op: str, *args: Any) -> list[c_void_p] | c_void_p | None:
     def convert_arg(arg: Any) -> Any:
         if str(type(arg)) == "<class 'PyCapsule'>":
             # No easy way to do isinstance check on PyCapsule
-            return torch._C._aoti.alloc_tensor_by_stealing_from_void_ptr(arg)
+            return torch._C._aoti.alloc_tensor_by_borrowing_from_void_ptr(arg)
         elif isinstance(arg, (list, tuple)):
             return type(arg)(convert_arg(a) for a in arg)
         else:

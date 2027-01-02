@@ -15,6 +15,11 @@ def alloc_tensors_by_stealing_from_void_ptrs(
 ) -> list[Tensor]: ...
 def alloc_tensor_by_stealing_from_void_ptr(
     handle: c_void_p,
+) -> Tensor: ...  # Deprecated: borrows the handle, despite its name.
+
+# AtenTensorHandle to Tensor; the caller keeps the handle
+def alloc_tensor_by_borrowing_from_void_ptr(
+    handle: c_void_p,
 ) -> Tensor: ...
 
 class AOTIModelContainerRunner(Protocol):
