@@ -20,6 +20,7 @@ try:
         test_ctx_manager_user_defined,
         test_dataclasses,
         test_decorators,
+        test_decorators_allow_in_graph,
         test_decorators_disable,
         test_decorators_graph_break,
         test_decorators_nonstrict_trace,
@@ -104,6 +105,7 @@ except ImportError:
     import test_ctx_manager_user_defined
     import test_dataclasses
     import test_decorators
+    import test_decorators_allow_in_graph
     import test_decorators_disable
     import test_decorators_graph_break
     import test_decorators_nonstrict_trace
@@ -219,6 +221,7 @@ tests = [
     test_decorators_set_stance.SetStanceTests,
     test_decorators_graph_break.GraphBreakDecoratorTests,
     test_decorators_disable.DisableTests,
+    test_decorators_allow_in_graph.AllowInGraphTests,
     test_dicts.DictTests,
     test_dicts_canonical_graph.CanonicalGraphTests,
     test_dicts_dunder_dict.DunderDictTests,
