@@ -4066,11 +4066,9 @@ class OutputGraph(OutputGraphCommon):
         ):
             return self._call_user_compiler(gm, example_inputs)
 
-    def _call_user_compiler(
-        self, gm: fx.GraphModule, example_inputs: list[Tensor]
-    ) -> CompiledFn:
-        if self.compiler_fn is None:
-            raise AssertionError("compiler_fn must not be None")
+    def _count_ops_and_attach_sources(
+        self, gm: fx.GraphModule
+    ) -> tuple[int, list[fx.Node]]:
         tot = 0
         placeholders = []
         for node in gm.graph.nodes:
@@ -4089,13 +4087,15 @@ class OutputGraph(OutputGraphCommon):
         # NOTE: can't move these into meta: https://github.com/pytorch/pytorch/issues/141640
         gm._param_name_to_source = self.param_name_to_source  # type: ignore[assignment]
         gm._source_to_user_stacks = self.source_to_user_stacks  # type: ignore[assignment]
+        return tot, placeholders
 
+    def _compiler_fn_for_this_graph(self, default: CompilerFn) -> CompilerFn:
         # Check for per-graph backend override (for debugging/bisecting)
         compiler_fn = (
             get_backend_override_for_compile_id(
                 self.dynamo_compile_id, config.debug_backend_override
             )
-            or self.compiler_fn
+            or default
         )
 
         # Check for per-graph inductor config override (for debugging/bisecting)
@@ -4106,6 +4106,15 @@ class OutputGraph(OutputGraphCommon):
             compiler_fn = _wrap_with_inductor_config(
                 compiler_fn, inductor_config_override
             )
+        return compiler_fn
+
+    def _call_user_compiler(
+        self, gm: fx.GraphModule, example_inputs: list[Tensor]
+    ) -> CompiledFn:
+        if self.compiler_fn is None:
+            raise AssertionError("compiler_fn must not be None")
+        tot, placeholders = self._count_ops_and_attach_sources(gm)
+        compiler_fn = self._compiler_fn_for_this_graph(self.compiler_fn)
 
         name = (
             compiler_fn.__name__
