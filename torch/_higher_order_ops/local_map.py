@@ -304,6 +304,61 @@ def _validate_partitioned_graphs(
     return num_activations
 
 
+def _run_fw_on_local_fake_inputs(
+    fw_gm: GraphModule,
+    _args: tuple[Any, ...],
+    local_map_kwargs: dict[str, Any],
+) -> tuple[GraphArg, Any]:
+    """
+    Runs the forward on fake inputs with local shapes, returns those inputs and
+    example gradients made from the outputs.
+    """
+    from torch._guards import detect_fake_mode
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    # If someone runs this hop under the default compiler backend ("eager")
+    # Then this path will be run with the actual user inputs. We convert them
+    # to fake tensors in order to not perform any actual compute.
+
+    fake_mode = detect_fake_mode(_args)
+    if fake_mode is None:
+        fake_mode = FakeTensorMode(allow_non_fake_inputs=True)
+
+    with fake_mode:
+        fw_inputs = redistribute_fw_inputs(
+            _args,
+            local_map_kwargs["in_placements"],
+            local_map_kwargs["device_mesh"],
+        )
+        if len(fw_inputs) != len(local_map_kwargs["in_placements"]):
+            raise AssertionError(
+                f"fw_inputs length ({len(fw_inputs)}) != "
+                f"in_placements length ({len(local_map_kwargs['in_placements'])})"
+            )
+
+    if not all(
+        (is_fake_tensor(t) or isinstance(t, (int, torch.SymInt))) for t in fw_inputs
+    ):
+        raise AssertionError(f"Unexpected element in {fw_inputs=}")
+
+    ctx = (
+        fake_mode.shape_env.ignore_fresh_unbacked_symbols
+        if fake_mode.shape_env is not None
+        else contextlib.nullcontext
+    )
+    with ctx():
+        fw_outs = fw_gm(*fw_inputs)
+
+    example_grads = pytree.tree_map(
+        _new_tensor,
+        fw_outs,
+    )
+    if not isinstance(example_grads, (list, tuple)):
+        example_grads = [example_grads]
+
+    return fw_inputs, example_grads
+
+
 def create_hop_fw_bw(
     fw_gm: GraphModule,
     *_args: Any,
@@ -315,8 +370,6 @@ def create_hop_fw_bw(
     # Avoid circular dependencies once we upstream with dynamo frontend
     from torch._dispatch.python import suspend_functionalization
     from torch._functorch.aot_autograd import AOTConfig, create_joint
-    from torch._guards import detect_fake_mode
-    from torch._subclasses.fake_tensor import FakeTensorMode
     from torch._subclasses.functional_tensor import disable_functional_mode
     from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing, make_fx
 
@@ -344,46 +397,9 @@ def create_hop_fw_bw(
 
     with suspend_functionalization(), disable_functional_mode():
         with disable_proxy_modes_tracing():
-            # If someone runs this hop under the default compiler backend ("eager")
-            # Then this path will be run with the actual user inputs. We convert them
-            # to fake tensors in order to not perform any actual compute.
-
-            fake_mode = detect_fake_mode(_args)
-            if fake_mode is None:
-                fake_mode = FakeTensorMode(allow_non_fake_inputs=True)
-
-            with fake_mode:
-                fw_inputs = redistribute_fw_inputs(
-                    _args,
-                    local_map_kwargs["in_placements"],
-                    local_map_kwargs["device_mesh"],
-                )
-                if len(fw_inputs) != len(local_map_kwargs["in_placements"]):
-                    raise AssertionError(
-                        f"fw_inputs length ({len(fw_inputs)}) != "
-                        f"in_placements length ({len(local_map_kwargs['in_placements'])})"
-                    )
-
-            if not all(
-                (is_fake_tensor(t) or isinstance(t, (int, torch.SymInt)))
-                for t in fw_inputs
-            ):
-                raise AssertionError(f"Unexpected element in {fw_inputs=}")
-
-            ctx = (
-                fake_mode.shape_env.ignore_fresh_unbacked_symbols
-                if fake_mode.shape_env is not None
-                else contextlib.nullcontext
+            fw_inputs, example_grads = _run_fw_on_local_fake_inputs(
+                fw_gm, _args, local_map_kwargs
             )
-            with ctx():
-                fw_outs = fw_gm(*fw_inputs)
-
-            example_grads = pytree.tree_map(
-                _new_tensor,
-                fw_outs,
-            )
-            if not isinstance(example_grads, (list, tuple)):
-                example_grads = [example_grads]
 
             num_fw_inputs = len(fw_inputs)
             num_fw_outputs = len(example_grads)
