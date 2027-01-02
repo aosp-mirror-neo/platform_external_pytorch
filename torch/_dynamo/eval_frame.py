@@ -2602,20 +2602,6 @@ def _split_off_shapes_spec(
     return None, dynamic_shapes
 
 
-def _export_constraints(
-    f: Callable[..., Any],
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-    constraints: list[Constraint] | None,
-    dynamic_shapes: _DimDynamicShapesSpec | None,
-) -> list[Constraint] | None:
-    """Returns the constraints passed to export or, if there are none, the ones that dynamic_shapes gives for these arguments."""
-    if constraints:
-        return constraints
-    combined_args = _combine_args(f, args, kwargs)
-    return _process_dynamic_shapes(combined_args, dynamic_shapes)
-
-
 def _flat_args_dynamic_dims(
     constraints: list[Constraint] | None, flat_args: list[Any]
 ) -> list[set[int]]:
@@ -2723,8 +2709,8 @@ def export(
         log_export_usage(event="export.private_api", flags={"_dynamo"})
 
     def inner(*args: Any, **kwargs: Any) -> ExportResult:
-        export_constraints = _export_constraints(
-            f, args, kwargs, constraints, dynamic_shapes
+        export_constraints = constraints or _process_dynamic_shapes(
+            _combine_args(f, args, kwargs), dynamic_shapes
         )
         check_if_dynamo_supported()
         torch._C._log_api_usage_once("torch._dynamo.export")
