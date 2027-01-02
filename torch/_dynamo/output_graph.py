@@ -1677,6 +1677,32 @@ class OutputGraph(OutputGraphCommon):
             if violation is not None:
                 escaped.add(violation)
 
+        roots = self._event_escape_roots(tx, all_stack_values)
+        # visit() walks dict keys as well as values, so events stored as set
+        # elements or dict keys (wrapped in HashableTracker) are reached.
+        VariableTracker.visit(_check, roots, side_effects=self.side_effects)
+
+        escaped_violations = [
+            msg
+            for i, (_, msg) in enumerate(self._pending_event_record_violations)
+            if i in escaped
+        ]
+        # Violations that did not escape stay pending rather than being
+        # cleared: close_local_generators and codegen_suffix run between the
+        # two scans in compile_subgraph and can make one escape through a
+        # mutation this scan cannot see yet.  Anything still pending after
+        # the final scan never escaped and is correctly never raised.
+        if escaped_violations:
+            raise RuntimeError("\n\n".join(escaped_violations))
+
+    def _event_escape_roots(
+        self,
+        tx: "InstructionTranslatorBase",
+        all_stack_values: list[list[VariableTracker]],
+    ) -> list[Any]:
+        """Values that are reconstructed or kept alive at subgraph exit: an
+        event or stream reachable from them is observable outside the
+        compiled region."""
         roots: list[Any] = [all_stack_values]
         # Attribute stores AND value mutations on tracked objects (list
         # appends, dict inserts, ...) both replay at subgraph exit, so a
@@ -1713,12 +1739,12 @@ class OutputGraph(OutputGraphCommon):
         # (so its items are already in all_stack_values), and one
         # surviving a graph break is itself in all_stack_values with
         # remaining_items populated by codegen_suffix before the second
-        # (post-codegen_suffix) call to this method in compile_subgraph
-        # -- see the comment there.
+        # (post-codegen_suffix) escape scan in compile_subgraph -- see the
+        # comment there.
         roots.append(self.backward_state)
         roots.append(self.side_effects.tensor_hooks)
         # tx.debug_locals holds args to reorderable logging calls (e.g.
-        # print).  This method and codegen_suffix are always called with
+        # print).  The escape scan and codegen_suffix are always called with
         # the same tx within one compile_subgraph invocation, and
         # codegen_suffix iterates exactly tx.debug_locals -- with the fast
         # path that skips codegen_suffix entirely gated on
@@ -1728,22 +1754,7 @@ class OutputGraph(OutputGraphCommon):
         # pre-existing gap: see the TODO on the codegen_suffix loop
         # below.
         roots.extend(args for _, args in tx.debug_locals)
-        # visit() walks dict keys as well as values, so events stored as set
-        # elements or dict keys (wrapped in HashableTracker) are reached.
-        VariableTracker.visit(_check, roots, side_effects=self.side_effects)
-
-        escaped_violations = [
-            msg
-            for i, (_, msg) in enumerate(self._pending_event_record_violations)
-            if i in escaped
-        ]
-        # Violations that did not escape stay pending rather than being
-        # cleared: close_local_generators and codegen_suffix run between the
-        # two scans in compile_subgraph and can make one escape through a
-        # mutation this scan cannot see yet.  Anything still pending after
-        # the final scan never escaped and is correctly never raised.
-        if escaped_violations:
-            raise RuntimeError("\n\n".join(escaped_violations))
+        return roots
 
     @property
     def graph(self) -> torch.fx.Graph:
@@ -4066,11 +4077,9 @@ class OutputGraph(OutputGraphCommon):
         ):
             return self._call_user_compiler(gm, example_inputs)
 
-    def _call_user_compiler(
-        self, gm: fx.GraphModule, example_inputs: list[Tensor]
-    ) -> CompiledFn:
-        if self.compiler_fn is None:
-            raise AssertionError("compiler_fn must not be None")
+    def _count_ops_and_attach_sources(
+        self, gm: fx.GraphModule
+    ) -> tuple[int, list[fx.Node]]:
         tot = 0
         placeholders = []
         for node in gm.graph.nodes:
@@ -4089,13 +4098,15 @@ class OutputGraph(OutputGraphCommon):
         # NOTE: can't move these into meta: https://github.com/pytorch/pytorch/issues/141640
         gm._param_name_to_source = self.param_name_to_source  # type: ignore[assignment]
         gm._source_to_user_stacks = self.source_to_user_stacks  # type: ignore[assignment]
+        return tot, placeholders
 
+    def _compiler_fn_for_this_graph(self, default: CompilerFn) -> CompilerFn:
         # Check for per-graph backend override (for debugging/bisecting)
         compiler_fn = (
             get_backend_override_for_compile_id(
                 self.dynamo_compile_id, config.debug_backend_override
             )
-            or self.compiler_fn
+            or default
         )
 
         # Check for per-graph inductor config override (for debugging/bisecting)
@@ -4106,6 +4117,15 @@ class OutputGraph(OutputGraphCommon):
             compiler_fn = _wrap_with_inductor_config(
                 compiler_fn, inductor_config_override
             )
+        return compiler_fn
+
+    def _call_user_compiler(
+        self, gm: fx.GraphModule, example_inputs: list[Tensor]
+    ) -> CompiledFn:
+        if self.compiler_fn is None:
+            raise AssertionError("compiler_fn must not be None")
+        tot, placeholders = self._count_ops_and_attach_sources(gm)
+        compiler_fn = self._compiler_fn_for_this_graph(self.compiler_fn)
 
         name = (
             compiler_fn.__name__
