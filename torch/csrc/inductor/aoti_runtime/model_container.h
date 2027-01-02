@@ -393,6 +393,13 @@ class AOTInductorModelContainer {
 
     model.run_single_threaded(
         input_handles, output_handles, stream, proxy_executor);
+#ifdef USE_CUDA
+    // A graph the caller captures around this call keeps reading the constants
+    // this run read.
+    if (is_stream_capturing(stream)) {
+      captured_cuda_graphs_ = true;
+    }
+#endif // USE_CUDA
   }
 
   const std::unordered_map<std::string, AtenTensorHandle> extract_constants_map(

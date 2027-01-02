@@ -12949,6 +12949,48 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         with self.assertRaisesRegex(RuntimeError, msg):
             runner.swap_constant_buffer()
 
+    def test_run_single_threaded_capture_rejects_constant_updates(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.randn(8, 16, device=device))
+
+            def forward(self, x):
+                return x @ torch.relu(self.w.t())
+
+        model = Model(self.device)
+        x = torch.randn(4, 16, device=self.device)
+        options = {"aot_inductor.use_runtime_constant_folding": True}
+        with config.patch(options):
+            so_path = AOTIRunnerUtil.legacy_compile(model, (x,))
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(
+            so_path, 1, self.device, "", True
+        )
+        fqns = runner.get_constant_names_to_original_fqns()
+        (name,) = [n for n, fqn in fqns.items() if fqn == "w"]
+        with torch.no_grad():
+            expected = model(x)
+        self.assertEqual(runner.run([x])[0], expected)
+
+        # The graph replays the folded constants it was captured with.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            (out,) = runner.run([x])
+        msg = "captured CUDA graphs"
+        new_w = torch.randn(8, 16, device=self.device)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            runner.update_constant_buffer({name: new_w}, False, False)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            runner.run_const_fold(False)
+        runner.update_constant_buffer({name: new_w}, True, False)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            runner.swap_constant_buffer()
+        graph.replay()
+        self.assertEqual(out, expected)
+
     def test_run_on_thread_without_cuda_context(self):
         if self.device != "cuda":
             raise unittest.SkipTest("requires CUDA")
