@@ -257,7 +257,7 @@ def check_signature_rewritable(graph: torch.fx.GraphModule) -> None:
     # pyrefly: ignore [implicit-any]
     input_errors = []
     for node in graph.graph.find_nodes(op="placeholder"):
-        # set in OutputGraph._call_user_compiler
+        # set in OutputGraph._count_ops_and_attach_sources
         if not hasattr(node, "_dynamo_source"):
             raise AssertionError("node is missing _dynamo_source attribute")
         if not hasattr(graph, "_source_to_user_stacks"):
