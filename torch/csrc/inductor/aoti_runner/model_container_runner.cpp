@@ -139,13 +139,16 @@ AOTIModelContainerRunner::AOTIModelContainerRunner(
         {name.c_str(),
          torch::aot_inductor::tensor_pointer_to_tensor_handle(&tensor)});
   }
-  AOTI_RUNTIME_ERROR_CODE_CHECK(create_with_external_constants_func_(
-      &container_handle_,
-      num_models,
-      device_str.c_str(),
-      cubin_dir.empty() ? nullptr : cubin_dir.c_str(),
-      entries.data(),
-      entries.size()));
+  // Reports the model's error, such as constants the map doesn't cover.
+  call_model("create_with_external_constants_func_", [&] {
+    return create_with_external_constants_func_(
+        &container_handle_,
+        num_models,
+        device_str.c_str(),
+        cubin_dir.empty() ? nullptr : cubin_dir.c_str(),
+        entries.data(),
+        entries.size());
+  });
 }
 
 void AOTIModelContainerRunner::load_aoti_symbols(

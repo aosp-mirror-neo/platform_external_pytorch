@@ -959,6 +959,40 @@ class AOTInductorTestsTemplate:
         model.load_state_dict(new_weights)
         self.assertEqual(optimized(*example_inputs), model(*example_inputs))
 
+    @unittest.skipIf(not HAS_GPU or GPU_TYPE != "cuda", "requires CUDA or ROCm")
+    def test_active_constant_update_waits_for_run_on_other_stream(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA or ROCm")
+
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w = torch.randn(256, 256, device=device)
+
+            def forward(self, x):
+                return x @ self.w
+
+        model = Model(self.device)
+        x = torch.randn(64, 256, device=self.device)
+        with torch.no_grad(), config.patch({"always_keep_tensor_constants": True}):
+            so_path = AOTIRunnerUtil.legacy_compile(model, (x,))
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 1, self.device)
+        (name,) = runner.get_constant_names_to_original_fqns()
+        expected = model(x)
+        self.assertEqual(runner.run([x])[0], expected)
+        new_w = torch.randn_like(model.w)
+        torch.cuda.synchronize()
+
+        # A non-blocking stream: the update's copies don't wait for it.
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            torch.cuda._sleep(int(500 * get_cycles_per_ms()))
+            (out,) = runner.run([x])
+        runner.update_constant_buffer({name: new_w}, False, False)
+        torch.cuda.synchronize()
+        self.assertEqual(out, expected)
+        self.assertEqual(runner.run([x])[0], x @ new_w)
+
     @unittest.skipIf(
         not TEST_WITH_ROCM, "Pinned async constant copy is default-on only on ROCm"
     )
@@ -10627,6 +10661,46 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         output = runner_call(test_inputs)
         self.assertEqual(expected, output)
 
+    @skip_if_device(lambda device: device == "mps", "MPS copies constants differently")
+    def test_update_constant_buffer_copies_declared_layout(self):
+        # A copy into the constant blob must fill exactly the slot the
+        # generated code reads with the constant's declared dtype and layout.
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.a = torch.randn(4, 4, device=device)
+                self.b = torch.randn(4, 4, device=device)
+
+            def forward(self, x):
+                return x @ self.a + self.b
+
+        model = Model(self.device)
+        x = torch.randn(4, 4, device=self.device)
+        with torch.no_grad(), config.patch({"always_keep_tensor_constants": True}):
+            so_path = AOTIRunnerUtil.legacy_compile(model, (x,))
+        runner = AOTIRunnerUtil.legacy_load_runner(self.device, so_path)
+
+        # The declared dtype, sizes and strides, at a nonzero storage offset.
+        new_a = torch.randn(2, 4, 4, device=self.device)[1]
+        runner.update_constant_buffer({"L__self___a": new_a}, False, False)
+        self.assertEqual(runner.run([x])[0], x @ new_a + model.b)
+
+        mismatched = {
+            "sizes": torch.randn(8, 4),
+            "dtype": torch.randn(4, 4, dtype=torch.float64),
+            "strides": torch.randn(4, 4).t(),
+        }
+        new_b = torch.randn(4, 4, device=self.device)
+        for what, tensor in mismatched.items():
+            with self.assertRaisesRegex(RuntimeError, f"'L__self___a' has {what}"):
+                runner.update_constant_buffer(
+                    {"L__self___a": tensor.to(self.device), "L__self___b": new_b},
+                    False,
+                    False,
+                )
+            # Nothing was copied: not into a's slot, past it into b's, or b.
+            self.assertEqual(runner.run([x])[0], x @ new_a + model.b)
+
     def test_update_inactive_constant_buffer(self):
         class Model(torch.nn.Module):
             def __init__(self, n, k, device):
@@ -10759,6 +10833,97 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
     @skip_if_device(
         lambda device: device not in ("cpu", "cuda"), "requires CPU or CUDA"
     )
+    def test_free_inactive_buffer_drops_constants_it_held(self):
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.a = torch.randn(4, 4, device=device)
+                self.b = torch.randn(4, 4, device=device)
+
+            def forward(self, x):
+                return x @ self.a + self.b
+
+        model = Model(self.device)
+        x = torch.randn(4, 4, device=self.device)
+        with torch.no_grad(), config.patch({"always_keep_tensor_constants": True}):
+            so_path = AOTIRunnerUtil.legacy_compile(model, (x,))
+        runner = AOTIRunnerUtil.legacy_load_runner(self.device, so_path)
+        names = list(runner.get_constant_names_to_original_fqns())
+
+        def new_weights():
+            return {name: torch.randn(4, 4, device=self.device) for name in names}
+
+        # Copies into the inactive blob go when it is freed.
+        runner.update_constant_buffer(new_weights(), True, False)
+        self.assertEqual(sorted(runner.extract_constants_map(True)), sorted(names))
+        runner.free_inactive_constant_buffer()
+        self.assertEqual(runner.extract_constants_map(True), {})
+
+        # So do the constants loaded with the model, once swapped out.
+        weights = new_weights()
+        runner.update_constant_buffer(weights, True, False)
+        runner.swap_constant_buffer()
+        runner.free_inactive_constant_buffer()
+        self.assertEqual(runner.extract_constants_map(True), {})
+        expected = x @ weights["L__self___a"] + weights["L__self___b"]
+        self.assertEqual(runner.run([x])[0], expected)
+
+        # Caller-managed constants have their own storage and stay.
+        user_weights = new_weights()
+        runner.update_constant_buffer(user_weights, True, False, True)
+        runner.free_inactive_constant_buffer()
+        kept = runner.extract_constants_map(True)
+        self.assertEqual(
+            {k: v.data_ptr() for k, v in kept.items()},
+            {k: v.data_ptr() for k, v in user_weights.items()},
+        )
+
+    @skip_if_device(
+        lambda device: device not in ("cpu", "cuda"), "requires CPU or CUDA"
+    )
+    def test_partial_inactive_update_refuses_fold(self):
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.randn(8, 4, device=device))
+                self.b = torch.nn.Parameter(torch.randn(4, device=device))
+
+            def forward(self, x):
+                return x @ torch.relu(self.w) + self.b
+
+        model = Model(self.device)
+        x = torch.randn(3, 8, device=self.device)
+        with config.patch({"aot_inductor.use_runtime_constant_folding": True}):
+            so_path = AOTIRunnerUtil.legacy_compile(model, (x,))
+        runner = AOTIRunnerUtil.legacy_load_runner(self.device, so_path)
+        with torch.no_grad():
+            expected = model(x)
+        self.assertEqual(runner.run([x])[0], expected)
+        fqns = runner.get_constant_names_to_original_fqns()
+        names = {fqn: n for n, fqn in fqns.items()}
+
+        # The update leaves out w, which the constant program reads.
+        new_b = torch.randn(4, device=self.device)
+        runner.update_constant_buffer({names["b"]: new_b}, True, False)
+        missing = f"has no {names['w']}"
+        with self.assertRaisesRegex(RuntimeError, missing):
+            runner.run_const_fold(True)
+        # It can be swapped in, but the run that would fold it refuses.
+        runner.swap_constant_buffer()
+        with self.assertRaisesRegex(RuntimeError, missing):
+            runner.run([x])
+        runner.swap_constant_buffer()
+        self.assertEqual(runner.run([x])[0], expected)
+
+        new_w = torch.randn(8, 4, device=self.device)
+        runner.update_constant_buffer({names["w"]: new_w}, True, False)
+        runner.run_const_fold(True)
+        runner.swap_constant_buffer()
+        self.assertEqual(runner.run([x])[0], x @ torch.relu(new_w) + new_b)
+
+    @skip_if_device(
+        lambda device: device not in ("cpu", "cuda"), "requires CPU or CUDA"
+    )
     def test_free_inactive_buffer_with_runtime_constant_folding(self):
         if self.device not in ("cpu", "cuda"):
             raise unittest.SkipTest("requires CPU or CUDA")
@@ -10812,6 +10977,48 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             self.assertEqual(runner.run([x])[0], expected, atol=1e-3, rtol=1e-3)
             runner.free_inactive_constant_buffer()
             self.assertEqual(runner.run([x])[0], expected, atol=1e-3, rtol=1e-3)
+
+    @skip_if_device(
+        lambda device: device not in ("cpu", "cuda"), "requires CPU or CUDA"
+    )
+    @parametrize("runtime_constant_folding", [False, True])
+    def test_create_with_external_constants_requires_every_constant(
+        self, runtime_constant_folding
+    ):
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.weight = torch.randn(6, 16, device=device)
+                self.bias = torch.randn(6, device=device)
+
+            def forward(self, a):
+                return torch.nn.functional.linear(a, self.weight, self.bias)
+
+        model = Model(self.device)
+        a = torch.randn(8, 16, device=self.device)
+        options = {
+            "always_keep_tensor_constants": True,
+            "aot_inductor.use_runtime_constant_folding": runtime_constant_folding,
+        }
+        with torch.no_grad(), config.patch(options):
+            so_path = AOTIRunnerUtil.legacy_compile(model, (a,))
+
+        def create(constants):
+            if self.device == "cpu":
+                return torch._C._aoti.AOTIModelContainerRunnerCpu(so_path, 1, constants)
+            return torch._C._aoti.AOTIModelContainerRunnerCuda(
+                so_path, 1, self.device, "", constants
+            )
+
+        # Keyed by FQN instead of the model's constant names.
+        by_fqn = {"weight": model.weight, "bias": model.bias}
+        with self.assertRaisesRegex(
+            RuntimeError, "has no L__self___weight, L__self___bias"
+        ):
+            create(by_fqn)
+        runner = create({f"L__self___{k}": v for k, v in by_fqn.items()})
+        with torch.no_grad():
+            self.assertEqual(runner.run([a])[0], model(a))
 
     def test_create_with_external_constants(self):
         # AOTInductorModelContainerCreateWithExternalConstants: a runner

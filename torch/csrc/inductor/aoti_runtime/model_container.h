@@ -84,20 +84,37 @@ struct ConstantBufferSet {
     }
   }
 
-  void reset(AOTInductorModel* model) {
-    fold_state = ConstantState::NONE;
-    blob.reset();
-    aux_cpu_blob.reset();
-    // Folding creates the folded constants again. Until then the buffer holds
-    // none, as before its first fold: a later update rebuilds the array from
-    // the map and must not find null handles there.
+  // Frees the blobs, and drops the constants whose data they held along with
+  // the folded ones, which folding creates again. Constants the caller manages
+  // keep their own storage and stay. A later update rebuilds the array from
+  // the map, so the dropped entries leave no null handles behind.
+  void reset(
+      AOTInductorModel* model,
+      size_t blob_size,
+      size_t aux_cpu_blob_size) {
+    auto held_in = [](void* data, const RAIIDataPtr& b, size_t size) {
+      auto* begin = static_cast<uint8_t*>(b.get());
+      auto* ptr = static_cast<uint8_t*>(data);
+      return begin != nullptr && ptr >= begin && ptr < begin + size;
+    };
     int num_constants = static_cast<int>(model->num_constants());
     for (int i = 0; i < num_constants; i++) {
-      if (model->constant_from_folded(i)) {
-        map->erase(model->constant_name(i));
+      auto it = map->find(model->constant_name(i));
+      if (it == map->end()) {
+        continue;
+      }
+      void* data = nullptr;
+      AOTI_TORCH_ERROR_CODE_CHECK(
+          aoti_torch_get_data_ptr(it->second.get(), &data));
+      if (model->constant_from_folded(i) || held_in(data, blob, blob_size) ||
+          held_in(data, aux_cpu_blob, aux_cpu_blob_size)) {
+        map->erase(it);
         array->at(i) = ConstantHandle();
       }
     }
+    fold_state = ConstantState::NONE;
+    blob.reset();
+    aux_cpu_blob.reset();
   }
 };
 
@@ -255,8 +272,11 @@ class AOTInductorModelContainer {
       m.update_constants_map(buffers_[0].map);
     });
 
-    // Populate the constants map with user-managed handles.
+    // Populate the constants map with user-managed handles. They are the only
+    // storage the constants get, so every one of them has to be there.
     update_constant_buffer(constants, false, false, /*user_managed=*/true);
+    check_has_all_constants(
+        active(), "AOTInductorModelContainerCreateWithExternalConstants");
 
     // Run constant folding and mark as done so run() won't re-fold.
     run_const_fold(false, nullptr, nullptr);
@@ -354,6 +374,7 @@ class AOTInductorModelContainer {
 
     auto& const_folded = active().fold_state;
     if (const_folded == ConstantState::INITIALIZED) {
+      check_has_all_constants(active(), "run_single_threaded");
       auto folded_const_map = model.run_const_fold(
           stream, proxy_executor, /* initialization = */ true);
       update_constant_buffer(
@@ -481,6 +502,7 @@ class AOTInductorModelContainer {
       std::unique_lock constants_folding_lk(model_exec_mutex_);
       // Checked under the lock, which keeps graphs from being captured.
       check_no_cuda_graphs();
+      check_has_all_constants(active(), "run_const_fold");
       auto lease = pool_.checkout();
       auto folded_const_map = lease->run_const_fold(stream, proxy_executor);
       update_constant_buffer(
@@ -491,6 +513,7 @@ class AOTInductorModelContainer {
       lease.mark_in_flight();
     } else {
       std::shared_lock model_lk(model_exec_mutex_);
+      check_has_all_constants(inactive(), "run_const_fold");
       auto lease = pool_.checkout(stream);
 
       // We swap the constant mapping to the inactive buffer in the model to run
@@ -666,6 +689,13 @@ class AOTInductorModelContainer {
       bool validate_full_update,
       bool user_managed = false,
       bool allow_h2d_copy = false) {
+    // Copies into the active buffer overwrite weights that runs already queued
+    // may still read, on streams the copies don't wait for. Keep new runs out
+    // and wait for the queued ones, as swapping buffers would have.
+    std::unique_lock<WritePrioritySharedMutex> active_copy_lk;
+    if (!use_inactive && !user_managed) {
+      active_copy_lk = std::unique_lock(model_exec_mutex_);
+    }
     if (!use_inactive) {
       check_no_cuda_graphs();
     }
@@ -712,9 +742,15 @@ class AOTInductorModelContainer {
                 " but expected device type " +
                 std::to_string(expected_const_device_type));
       }
+      if (!user_managed) {
+        check_copy_source(idx, constant_name, it->second);
+      }
     }
 
     int32_t model_device_type = model.get_device_type();
+    if (active_copy_lk.owns_lock()) {
+      pool_.wait_for_in_flight_runs();
+    }
 
     auto& target = use_inactive ? inactive() : active();
     auto& source = use_inactive ? active() : inactive();
@@ -786,16 +822,23 @@ class AOTInductorModelContainer {
         continue;
       }
 
+      // The copy fills the constant's slot, which the generated code reads
+      // with the declared dtype and layout: copy the bytes that layout spans
+      // from the source's data pointer, to the declared offset in the slot.
       void* user_constant_ptr;
-      int64_t constant_size;
-      int64_t* stride;
-      int64_t offset;
-      aoti_torch_get_data_ptr(tensor, &user_constant_ptr);
-      aoti_torch_get_storage_size(tensor, &constant_size);
-      AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_get_strides(tensor, &stride));
       AOTI_TORCH_ERROR_CODE_CHECK(
-          aoti_torch_get_storage_offset(tensor, &offset));
+          aoti_torch_get_data_ptr(tensor, &user_constant_ptr));
       auto dtype = model.constant_dtype(idx);
+      const int64_t* stride = model.constant_stride(idx);
+      int64_t offset = static_cast<int64_t>(model.constant_offset(idx));
+      int64_t constant_size = declared_span_bytes(idx);
+      size_t dst_offset_bytes =
+          static_cast<size_t>(offset) * aoti_torch_dtype_element_size(dtype);
+      AOTI_RUNTIME_CHECK(
+          dst_offset_bytes + static_cast<size_t>(constant_size) <=
+              model.constant_data_size(idx),
+          "update_constant_buffer: constant '" + constant_name +
+              "' spans more bytes than its slot");
 
       AtenTensorHandle tensor_handle = nullptr;
 
@@ -807,7 +850,10 @@ class AOTInductorModelContainer {
             target.ensure_aux_cpu_blob(aux_cpu_blob_size_));
         uint8_t* internal_constants_ptr =
             aux_blob_ptr + aux_cpu_constants_internal_offset_[this_aux_cpu_idx];
-        memcpy(internal_constants_ptr, user_constant_ptr, constant_size);
+        memcpy(
+            internal_constants_ptr + dst_offset_bytes,
+            user_constant_ptr,
+            constant_size);
         AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_create_tensor_from_blob(
             internal_constants_ptr,
             model.constant_ndim(idx),
@@ -825,20 +871,26 @@ class AOTInductorModelContainer {
         // Move the data to container handled blob.
         uint8_t* internal_constants_ptr =
             constants_blob_ptr + constants_internal_offset_[this_main_idx];
+        uint8_t* copy_dst = internal_constants_ptr + dst_offset_bytes;
 
 #ifdef USE_XPU
         sycl::queue* queue_ptr = nullptr;
         aoti_torch_get_current_sycl_queue((void**)&queue_ptr);
-        queue_ptr
-            ->memcpy(internal_constants_ptr, user_constant_ptr, constant_size)
-            .wait();
+        queue_ptr->memcpy(copy_dst, user_constant_ptr, constant_size).wait();
 #elif USE_MPS
+        // MPS copies the source's whole storage buffer from its offset.
+        int64_t storage_size = 0;
+        int64_t src_offset = 0;
+        AOTI_TORCH_ERROR_CODE_CHECK(
+            aoti_torch_get_storage_size(tensor, &storage_size));
+        AOTI_TORCH_ERROR_CODE_CHECK(
+            aoti_torch_get_storage_offset(tensor, &src_offset));
         internal_constants_ptr = constants_blob_ptr;
         aoti_torch_mps_copy_buffer(
             user_constant_ptr,
             constants_blob_ptr,
-            constant_size,
-            offset,
+            storage_size,
+            src_offset,
             constants_internal_offset_[this_main_idx]);
         // For mps tensors, all constants are stored in one buffer, with the
         // offset being where the constant starts. So we want to change the
@@ -873,12 +925,10 @@ class AOTInductorModelContainer {
         }
         if (use_staging) {
           staging_pool->copyH2DViaStage(
-              internal_constants_ptr,
-              user_constant_ptr,
-              static_cast<size_t>(constant_size));
+              copy_dst, user_constant_ptr, static_cast<size_t>(constant_size));
         } else {
           aoti_cuda_memcpy_throttled(
-              internal_constants_ptr,
+              copy_dst,
               user_constant_ptr,
               static_cast<size_t>(constant_size),
               cudaMemcpyDefault);
@@ -893,18 +943,16 @@ class AOTInductorModelContainer {
         AOTI_TORCH_ERROR_CODE_CHECK(
             aoti_torch_get_device_index(tensor, &src_device_idx));
         privateuse1_memcpy(
-            internal_constants_ptr,
+            copy_dst,
             user_constant_ptr,
             static_cast<size_t>(constant_size),
             model.get_device_idx(),
             src_device_type,
             src_device_idx);
 #else
-        memcpy(internal_constants_ptr, user_constant_ptr, constant_size);
+        memcpy(copy_dst, user_constant_ptr, constant_size);
 #endif
         // Generate Tensor from container handled blob.
-        // We extract stride and offset from provided Tensor since we do not
-        // guarantee that the tensor is contiguous.
         int device_idx = model.get_device_idx();
         AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_create_tensor_from_blob(
             internal_constants_ptr,
@@ -957,6 +1005,97 @@ class AOTInductorModelContainer {
 #endif // AOTI_USE_PRIVATEUSE1
   }
 
+  // The generated code reads every non-folded constant through its handle, so
+  // a buffer it runs with must hold them all, empty parameters aside, which
+  // assert_all_constants() also lets callers leave out. Each fold checks the
+  // buffer it marks ready to run with; a buffer swapped in without a fold is
+  // checked by the run that folds it.
+  void check_has_all_constants(
+      const ConstantBufferSet& buffer,
+      const std::string& action) {
+    const auto& model = pool_.primary_model();
+    std::string missing;
+    for (size_t idx = 0; idx < model.num_constants(); idx++) {
+      auto index = static_cast<int64_t>(idx);
+      if (model.constant_from_folded(index) || _is_empty_parameter_type(idx)) {
+        continue;
+      }
+      std::string name = model.constant_name(index);
+      if (buffer.map->find(name) == buffer.map->end()) {
+        missing += (missing.empty() ? "" : ", ") + name;
+      }
+    }
+    AOTI_RUNTIME_CHECK(
+        missing.empty(), action + ": the constant buffer has no " + missing);
+  }
+
+  // A copy into a constant's slot is read with the declared dtype and layout,
+  // so its source has to have them (strides only matter where a size is > 1).
+  void check_copy_source(
+      size_t idx,
+      const std::string& name,
+      AtenTensorHandle tensor) {
+    auto& model = pool_.primary_model();
+    auto index = static_cast<int64_t>(idx);
+    int32_t dtype = 0;
+    AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_get_dtype(tensor, &dtype));
+    AOTI_RUNTIME_CHECK(
+        dtype == model.constant_dtype(index),
+        "update_constant_buffer: constant '" + name + "' has dtype " +
+            std::to_string(dtype) + " but expected dtype " +
+            std::to_string(model.constant_dtype(index)));
+
+    int64_t ndim = 0;
+    int64_t* sizes = nullptr;
+    int64_t* strides = nullptr;
+    AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_get_dim(tensor, &ndim));
+    AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_get_sizes(tensor, &sizes));
+    AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_get_strides(tensor, &strides));
+    auto expected_ndim = static_cast<int64_t>(model.constant_ndim(index));
+    const int64_t* expected_sizes = model.constant_shape(index);
+    const int64_t* expected_strides = model.constant_stride(index);
+    auto to_string = [](const int64_t* values, int64_t n) {
+      std::string out = "[";
+      for (int64_t i = 0; i < n; i++) {
+        out += (i ? ", " : "") + std::to_string(values[i]);
+      }
+      return out + "]";
+    };
+    bool same_sizes = ndim == expected_ndim &&
+        std::equal(sizes, sizes + ndim, expected_sizes);
+    AOTI_RUNTIME_CHECK(
+        same_sizes,
+        "update_constant_buffer: constant '" + name + "' has sizes " +
+            to_string(sizes, ndim) + " but expected sizes " +
+            to_string(expected_sizes, expected_ndim));
+    for (int64_t i = 0; i < ndim; i++) {
+      AOTI_RUNTIME_CHECK(
+          sizes[i] <= 1 || strides[i] == expected_strides[i],
+          "update_constant_buffer: constant '" + name + "' has strides " +
+              to_string(strides, ndim) + " but expected strides " +
+              to_string(expected_strides, ndim));
+    }
+  }
+
+  // Bytes from a constant's first element to the end of its last one.
+  int64_t declared_span_bytes(size_t idx) {
+    auto& model = pool_.primary_model();
+    auto index = static_cast<int64_t>(idx);
+    auto ndim = model.constant_ndim(index);
+    const int64_t* sizes = model.constant_shape(index);
+    const int64_t* strides = model.constant_stride(index);
+    int64_t last = 0;
+    for (size_t i = 0; i < ndim; i++) {
+      if (sizes[i] == 0) {
+        return 0;
+      }
+      last += (sizes[i] - 1) * strides[i];
+    }
+    auto element_size = static_cast<int64_t>(
+        aoti_torch_dtype_element_size(model.constant_dtype(index)));
+    return (last + 1) * element_size;
+  }
+
   void swap_constant_buffer() {
     std::lock_guard unique_lk(model_exec_mutex_);
     check_no_cuda_graphs();
@@ -971,7 +1110,7 @@ class AOTInductorModelContainer {
   }
 
   void free_inactive_constant_buffer() {
-    inactive().reset(&pool_.primary_model());
+    inactive().reset(&pool_.primary_model(), blob_size_, aux_cpu_blob_size_);
   }
 
   size_t num_inputs() const {
@@ -1097,6 +1236,7 @@ class AOTInductorModelContainer {
         // A racing active update can pass its own check while a graph is
         // captured; refolding would free the constants the graph reads.
         check_no_cuda_graphs();
+        check_has_all_constants(active(), "run");
         auto lease = pool_.checkout();
         auto folded_const_map = lease->run_const_fold(
             stream, proxy_executor, /* initialization = */ true);
