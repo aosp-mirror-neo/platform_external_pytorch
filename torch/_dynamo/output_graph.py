@@ -3217,6 +3217,38 @@ class OutputGraph(OutputGraphCommon):
             return ReconstructionStatus.UNKNOWN
         # Continuation codegen supplies graph outputs before restoring these values.
         cg = PyCodegen(self.root_tx, reconstruction_graph_outputs=True)
+        frame_values = self._continuation_frame_values(tx)
+        if frame_values is None:
+            return ReconstructionStatus.UNKNOWN
+        values, cells, result = frame_values
+
+        if (
+            self.backward_state
+            or self.side_effects.tensor_hooks
+            or self.side_effects.save_for_backward
+        ):
+            result = ReconstructionStatus.UNKNOWN
+        for value in values:
+            status = cg.can_reconstruct(value)
+            if status is ReconstructionStatus.IMPOSSIBLE:
+                return ReconstructionStatus.IMPOSSIBLE
+            if status is ReconstructionStatus.UNKNOWN:
+                result = ReconstructionStatus.UNKNOWN
+        status = self._side_effects_reconstruction_status(cg, cells)
+        if status is ReconstructionStatus.IMPOSSIBLE:
+            return ReconstructionStatus.IMPOSSIBLE
+        if status is ReconstructionStatus.UNKNOWN:
+            result = ReconstructionStatus.UNKNOWN
+        return result
+
+    def _continuation_frame_values(
+        self, tx: "InstructionTranslatorBase"
+    ) -> (
+        tuple[list[VariableTracker], set[VariableTracker], ReconstructionStatus] | None
+    ):
+        """Collect the stack values, live locals and cells of every frame from
+        tx up to the root frame. Returns None if a frame has state that
+        can_reconstruct_continuation does not inspect."""
         values: list[VariableTracker] = []
         cells: set[VariableTracker] = set()
         result = ReconstructionStatus.PROVEN
@@ -3229,7 +3261,7 @@ class OutputGraph(OutputGraphCommon):
                 or current.exn_vt_stack
                 or current.export
             ):
-                return ReconstructionStatus.UNKNOWN
+                return None
             reads = livevars_analysis(current.instructions, current.current_instruction)
             reads = {
                 r.replace(".", "implicit") if r.startswith(".") else r for r in reads
@@ -3258,18 +3290,14 @@ class OutputGraph(OutputGraphCommon):
                     values.append(cell)
             current = current.parent
 
-        if (
-            self.backward_state
-            or self.side_effects.tensor_hooks
-            or self.side_effects.save_for_backward
-        ):
-            result = ReconstructionStatus.UNKNOWN
-        for value in values:
-            status = cg.can_reconstruct(value)
-            if status is ReconstructionStatus.IMPOSSIBLE:
-                return ReconstructionStatus.IMPOSSIBLE
-            if status is ReconstructionStatus.UNKNOWN:
-                result = ReconstructionStatus.UNKNOWN
+        return values, cells, result
+
+    def _side_effects_reconstruction_status(
+        self, cg: PyCodegen, cells: set[VariableTracker]
+    ) -> ReconstructionStatus:
+        """Whether codegen can reconstruct the objects whose mutations are
+        replayed after the graph."""
+        result = ReconstructionStatus.PROVEN
         for var in self.side_effects._get_modified_vars():
             if isinstance(var.mutation_type, AttributeMutationNew):
                 if (
