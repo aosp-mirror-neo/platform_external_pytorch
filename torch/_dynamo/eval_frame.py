@@ -147,7 +147,7 @@ if TYPE_CHECKING:
     from torch._dynamo.package import CompilePackage
     from torch._dynamo.repro.after_dynamo import WrapBackendDebug
     from torch._subclasses.fake_tensor import CppFakeTensorMode, FakeTensorMode
-    from torch.export._trace import _DynamicShapesInput
+    from torch.export._trace import _DimDynamicShapesSpec, _DynamicShapesInput
     from torch.fx.experimental.proxy_tensor import _DecompositionTable
     from torch.fx.node import Target
 
@@ -2575,6 +2575,65 @@ def _export_aten_graph(
     return graph
 
 
+def _split_off_shapes_spec(
+    dynamic_shapes: _DynamicShapesInput,
+    constraints: list[Constraint] | None,
+    prefer_deferred_runtime_asserts_over_guards: bool,
+) -> tuple[ShapesSpec | ParamsSpec | None, _DimDynamicShapesSpec | None]:
+    """Returns (dynamic_shapes, None) if export got a ShapesSpec or ParamsSpec, else (None, dynamic_shapes)."""
+    # `dynamic_shapes` is overloaded: it accepts the Dim-based dict/tuple/list
+    # spec, OR the new ShapesSpec/ParamsSpec API. If the latter is passed, we
+    # route it through dynamo's `dynamic_shapes` mechanism and skip the legacy
+    # constraint processing.
+    from torch.fx.experimental.dynamic_spec import (
+        _SHAPES_SPEC_VS_DEFERRED_RUNTIME_ASSERTS_MSG,
+    )
+
+    if isinstance(dynamic_shapes, (ShapesSpec, ParamsSpec)):
+        if constraints:
+            raise ValueError(
+                "`dynamic_shapes=ShapesSpec(...)` cannot be combined with "
+                "`constraints`. ShapesSpec controls dynamic behavior on its own."
+            )
+        if prefer_deferred_runtime_asserts_over_guards:
+            raise ValueError(_SHAPES_SPEC_VS_DEFERRED_RUNTIME_ASSERTS_MSG)
+        # ParamsSpec is normalized to ShapesSpec downstream in OptimizeContext.
+        return dynamic_shapes, None
+    return None, dynamic_shapes
+
+
+def _export_constraints(
+    f: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    constraints: list[Constraint] | None,
+    dynamic_shapes: _DimDynamicShapesSpec | None,
+) -> list[Constraint] | None:
+    """Returns the constraints passed to export or, if there are none, the ones that dynamic_shapes gives for these arguments."""
+    if constraints:
+        return constraints
+    combined_args = _combine_args(f, args, kwargs)
+    return _process_dynamic_shapes(combined_args, dynamic_shapes)
+
+
+def _flat_args_dynamic_dims(
+    constraints: list[Constraint] | None, flat_args: list[Any]
+) -> list[set[int]]:
+    """Returns, for each flat argument of export, the dims that its constraints leave dynamic."""
+    return [
+        {
+            c.dim
+            for c in (constraints or ())
+            if (
+                c.t_id == id(x)
+                and not isinstance(c, _RelaxedConstraint)
+                and c.constraint_range.vr.lower != c.constraint_range.vr.upper
+            )
+        }
+        for x in flat_args
+    ]
+
+
 def export(
     f: Callable[..., Any],
     *extra_args: Any,
@@ -2656,42 +2715,17 @@ def export(
     if config.debug_force_graph_break_on_leaf_return:
         raise unittest.SkipTest("Cannot force graph break on export")
 
-    # `dynamic_shapes` is overloaded: it accepts the Dim-based dict/tuple/list
-    # spec, OR the new ShapesSpec/ParamsSpec API. If the latter is passed, we
-    # route it through dynamo's `dynamic_shapes` mechanism and skip the legacy
-    # constraint processing.
-    from torch.fx.experimental.dynamic_spec import (
-        _SHAPES_SPEC_VS_DEFERRED_RUNTIME_ASSERTS_MSG,
+    dyn_spec, dynamic_shapes = _split_off_shapes_spec(
+        dynamic_shapes, constraints, prefer_deferred_runtime_asserts_over_guards
     )
-
-    dyn_spec: ShapesSpec | ParamsSpec | None = None
-    if isinstance(dynamic_shapes, (ShapesSpec, ParamsSpec)):
-        if constraints:
-            raise ValueError(
-                "`dynamic_shapes=ShapesSpec(...)` cannot be combined with "
-                "`constraints`. ShapesSpec controls dynamic behavior on its own."
-            )
-        if prefer_deferred_runtime_asserts_over_guards:
-            raise ValueError(_SHAPES_SPEC_VS_DEFERRED_RUNTIME_ASSERTS_MSG)
-        # ParamsSpec is normalized to ShapesSpec downstream in OptimizeContext.
-        dyn_spec = dynamic_shapes
-        dynamic_shapes = None
 
     if _log_export_usage:
         log_export_usage(event="export.private_api", flags={"_dynamo"})
 
-    # Deal with "local variable referenced before assignment"
-    _f = f
-    _constraints = constraints
-
     def inner(*args: Any, **kwargs: Any) -> ExportResult:
-        if not _constraints:
-            combined_args = _combine_args(_f, args, kwargs)
-            constraints = _process_dynamic_shapes(combined_args, dynamic_shapes)
-        else:
-            constraints = _constraints
-
-        f = _f
+        export_constraints = _export_constraints(
+            f, args, kwargs, constraints, dynamic_shapes
+        )
         check_if_dynamo_supported()
         torch._C._log_api_usage_once("torch._dynamo.export")
         if decomposition_table is not None:
@@ -2704,8 +2738,8 @@ def export(
                 raise AssertionError(
                     "pre_dispatch=True can only be used when aten_graph=True"
                 )
-        f = innermost_fn(f)
-        call_to_inspect = f.forward if isinstance(f, torch.nn.Module) else f
+        fn = innermost_fn(f)
+        call_to_inspect = fn.forward if isinstance(fn, torch.nn.Module) else fn
         original_signature = inspect.signature(call_to_inspect)  # type: ignore[arg-type]
         capture = _ExportCapture()
 
@@ -2727,12 +2761,12 @@ def export(
         flat_args, in_spec = pytree.tree_flatten((args, kwargs))
 
         result_traced, constraint_violation_error = _trace_for_export(
-            f,
+            fn,
             args,
             kwargs,
             dynamo_normalization_capturing_compiler,
             guard_export_print,
-            constraints=constraints,
+            constraints=export_constraints,
             dyn_spec=dyn_spec,
             tracing_mode=tracing_mode,
             specialize_float=specialize_float,
@@ -2801,18 +2835,9 @@ def export(
             )
 
         if same_signature:
-            flat_args_dynamic_dims = [
-                {
-                    c.dim
-                    for c in (constraints or ())
-                    if (
-                        c.t_id == id(x)
-                        and not isinstance(c, _RelaxedConstraint)
-                        and c.constraint_range.vr.lower != c.constraint_range.vr.upper
-                    )
-                }
-                for x in flat_args
-            ]
+            flat_args_dynamic_dims = _flat_args_dynamic_dims(
+                export_constraints, flat_args
+            )
             graph = rewrite_signature(
                 original_signature,
                 graph,
