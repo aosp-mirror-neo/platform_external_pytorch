@@ -959,6 +959,52 @@ class AOTInductorTestsTemplate:
         model.load_state_dict(new_weights)
         self.assertEqual(optimized(*example_inputs), model(*example_inputs))
 
+    @unittest.skipIf(not HAS_GPU or GPU_TYPE != "cuda", "requires CUDA or ROCm")
+    @config.patch(
+        {
+            "always_keep_tensor_constants": True,
+            "aot_inductor.weight_use_caching_allocator": True,
+        }
+    )
+    def test_weight_use_caching_allocator_free_waits_for_queued_run(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA or ROCm")
+
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w = torch.randn(1024, 1024, device=device)
+
+            def forward(self, x):
+                return x @ self.w
+
+        model = Model(self.device)
+        x = torch.randn(64, 1024, device=self.device)
+        with torch.no_grad():
+            so_path = AOTIRunnerUtil.legacy_compile(model, (x,))
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 1, self.device)
+        (name,) = runner.get_constant_names_to_original_fqns()
+        expected = model(x)
+        self.assertEqual(runner.run([x])[0], expected)
+        runner.update_constant_buffer({name: torch.randn_like(model.w)}, True, False)
+        # A first launch of the fill kernel below would load it, which waits
+        # for the device.
+        torch.full((4,), float("nan"), device=self.device)
+        torch.cuda.synchronize()
+
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            torch.cuda._sleep(int(500 * get_cycles_per_ms()))
+            (out,) = runner.run([x])
+        freed_ptr = runner.extract_constants_map(False)[name].data_ptr()
+        runner.swap_constant_buffer()
+        # The queued run still reads the weights this frees.
+        runner.free_inactive_constant_buffer()
+        reused = torch.full_like(model.w, float("nan"))
+        self.assertEqual(reused.data_ptr(), freed_ptr)
+        torch.cuda.synchronize()
+        self.assertEqual(out, expected)
+
     @unittest.skipIf(
         not TEST_WITH_ROCM, "Pinned async constant copy is default-on only on ROCm"
     )

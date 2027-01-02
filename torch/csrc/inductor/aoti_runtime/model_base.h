@@ -1210,10 +1210,31 @@ inline std::unique_ptr<PinnedStagingPool> tryMakeConstantsStagingPool(
 RAIIDataPtr RAII_gpuMalloc(size_t num_bytes) {
 #ifdef AOT_INDUCTOR_USE_CACHING_ALLOCATOR
   // Use caching allocator for allocating GPU memory
+  int device = 0;
+  AOTI_RUNTIME_CUDA_CHECK(cudaGetDevice(&device));
   void* data_ptr = nullptr;
   AOTI_TORCH_ERROR_CODE_CHECK(
       aoti_torch_cuda_caching_allocator_raw_alloc(num_bytes, &data_ptr));
-  auto deleter = [](void* ptr) noexcept {
+  auto deleter = [device](void* ptr) noexcept {
+    // Unlike cudaFree, the caching allocator hands the memory out again right
+    // away, while runs queued on any stream may still read it. Wait for them,
+    // as cudaFree's implicit synchronization does.
+    int current_device = device;
+    cudaError_t code = cudaGetDevice(&current_device);
+    if (code == cudaSuccess && current_device != device) {
+      code = cudaSetDevice(device);
+    }
+    if (code == cudaSuccess) {
+      code = cudaDeviceSynchronize();
+      if (current_device != device) {
+        (void)cudaSetDevice(current_device);
+      }
+    }
+    if (code != cudaSuccess) {
+      std::cerr << "Failed to wait for the device before freeing GPU memory in "
+                << "AOTInductor model (caching allocator): "
+                << cudaGetErrorString(code) << '\n';
+    }
     auto err = aoti_torch_cuda_caching_allocator_raw_delete(ptr);
     if (err != AOTI_TORCH_SUCCESS) {
       std::cerr
