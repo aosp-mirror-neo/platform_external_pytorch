@@ -278,8 +278,11 @@ class AOTInductorModelContainer {
     check_has_all_constants(
         active(), "AOTInductorModelContainerCreateWithExternalConstants");
 
-    // Run constant folding and mark as done so run() won't re-fold.
-    run_const_fold(false, nullptr, nullptr);
+    // Run constant folding and mark as done so run() won't re-fold, unless
+    // the constant program needs the proxy executor, which only run() gets.
+    if (!model->const_run_calls_proxy_executor()) {
+      run_const_fold(false, nullptr, nullptr);
+    }
 
     in_spec_ = model->get_in_spec();
     out_spec_ = model->get_out_spec();

@@ -11020,6 +11020,59 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         with torch.no_grad():
             self.assertEqual(runner.run([a])[0], model(a))
 
+    @skip_if_device(
+        lambda device: device not in ("cpu", "cuda"), "requires CPU or CUDA"
+    )
+    @parametrize("fold_with_custom_op", [False, True])
+    def test_create_with_external_constants_folds_at_creation(
+        self, fold_with_custom_op
+    ):
+        # The external-constants constructor folds right away, but has no proxy
+        # executor for a constant program that calls a custom op through one.
+        with torch.library._scoped_library("aoti_external_fold", "FRAGMENT") as lib:
+            lib.define("scale(Tensor x) -> Tensor")
+            lib.impl("scale", lambda x: x * 2, "CompositeExplicitAutograd")
+
+            def fold(w):
+                if fold_with_custom_op:
+                    return torch.ops.aoti_external_fold.scale(w)
+                return w * 2
+
+            class Model(torch.nn.Module):
+                def __init__(self, device):
+                    super().__init__()
+                    self.w = torch.randn(8, 4, device=device)
+
+                def forward(self, x):
+                    return x @ fold(self.w)
+
+            model = Model(self.device)
+            x = torch.randn(3, 8, device=self.device)
+            options = {
+                "always_keep_tensor_constants": True,
+                "aot_inductor.use_runtime_constant_folding": True,
+            }
+            with torch.no_grad(), config.patch(options):
+                so_path = AOTIRunnerUtil.legacy_compile(model, (x,))
+
+            w = torch.randn_like(model.w)
+            constants = {"L__self___w": w}
+            if self.device == "cpu":
+                runner = torch._C._aoti.AOTIModelContainerRunnerCpu(
+                    so_path, 1, constants
+                )
+            else:
+                runner = torch._C._aoti.AOTIModelContainerRunnerCuda(
+                    so_path, 1, self.device, "", constants
+                )
+            expected = x @ (w * 2)
+            # Without the proxy executor the fold waits for the first run;
+            # otherwise it already happened, before this change.
+            w.add_(1)
+            if fold_with_custom_op:
+                expected = x @ (w * 2)
+            self.assertEqual(runner.run([x])[0], expected)
+
     def test_create_with_external_constants(self):
         # AOTInductorModelContainerCreateWithExternalConstants: a runner
         # built from caller-supplied weights must use those weights at

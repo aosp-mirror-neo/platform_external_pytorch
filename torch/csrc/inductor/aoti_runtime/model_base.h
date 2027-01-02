@@ -2246,6 +2246,10 @@ class AOTInductorModelBase {
     return constants_info_.size();
   }
 
+  bool const_run_calls_proxy_executor() const {
+    return const_run_calls_proxy_executor_;
+  }
+
   size_t num_folded_constants() const {
     size_t total_consts = this->num_constants();
     size_t folded_consts = 0;
@@ -2579,6 +2583,8 @@ class AOTInductorModelBase {
 
   // Set by generated code compiled with aot_inductor.cudagraphs=True.
   bool cudagraphs_{false};
+  // Set by generated code whose constant program calls the proxy executor.
+  bool const_run_calls_proxy_executor_{false};
 #ifdef USE_CUDA
   using CudaGraphManagerPtr =
       std::unique_ptr<CudaGraphManager, void (*)(CudaGraphManager*)>;
