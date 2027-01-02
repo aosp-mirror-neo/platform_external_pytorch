@@ -10415,6 +10415,33 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         with config.patch(patches):
             self.check_model(Model(self.device), example_inputs, atol=3e-4, rtol=3e-4)
 
+    @parametrize("constant", ["none", "empty"])
+    @parametrize("package_constants_in_so", [False, True])
+    def test_binary_blob_package_without_constant_bytes(
+        self, package_constants_in_so, constant
+    ):
+        # A program that stores no constant bytes gets an empty weights blob,
+        # which must still load although mmap() refuses a zero length.
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                if constant == "empty":
+                    self.register_buffer("empty", torch.empty(0, device=device))
+
+            def forward(self, x):
+                if constant == "empty":
+                    x = torch.cat([x.flatten(), self.empty])
+                return torch.relu(x) * 2
+
+        example_inputs = (torch.randn(4, 8, device=self.device),)
+        patches = {
+            "always_keep_tensor_constants": True,
+            "aot_inductor.package_constants_in_so": package_constants_in_so,
+            "aot_inductor.package_constants_on_disk_format": "binary_blob",
+        }
+        with config.patch(patches):
+            self.check_model(Model(self.device), example_inputs)
+
     def test_weight_on_disk_legacy(self):
         class Model(torch.nn.Module):
             def __init__(self, n, k, device):

@@ -631,6 +631,15 @@ void AOTIModelContainerRunner::update_constant_buffer_from_blob(
   uint64_t weights_size;
   AOTI_RUNTIME_ERROR_CODE_CHECK(
       get_constants_blob_size_func_(container_handle_, &weights_size));
+  // A program that stores no constant bytes has an empty blob, which can't be
+  // mapped. Loading it still creates the program's zero-size constants, and
+  // reads nothing from the pointer.
+  if (weights_size == 0) {
+    call_model("update_constants_from_blob_func_", [&] {
+      return update_constants_from_blob_func_(container_handle_, nullptr);
+    });
+    return;
+  }
 
 #ifdef _WIN32
   // Proper Windows file mapping implementation
