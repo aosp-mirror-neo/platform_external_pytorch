@@ -164,76 +164,12 @@ def handle_autograd_grad(self, tx: "InstructionTranslatorBase", *args, **kwargs)
         Unsafe because y's grad_fn was consumed by autograd.grad. Trying to
         backward through y later would error.
     """
-    from .. import compiled_autograd, config
     from .builder import wrap_fx_proxy
     from .constant import ConstantVariable
     from .dicts import ConstDictVariable, OrderedDictVariable
-    from .tensor import _contains_graph_intermediate, TensorVariable
+    from .tensor import TensorVariable
 
-    if not config.trace_autograd_ops:
-        inputs = args[1] if len(args) >= 2 else kwargs.get("inputs")
-        skip_frame = (
-            _contains_graph_intermediate(inputs) or tx.has_live_graph_intermediate()
-        )
-        # AOTAutograd does not preserve relationships between outputs of
-        # a compiled prefix. Skip this invocation if eager grad targets an
-        # intermediate or another differentiable intermediate stays live.
-        unimplemented(
-            gb_type="using `torch.autograd.grad` with `torch._dynamo.config.trace_autograd_ops=False`",
-            context=f"trace_autograd_ops={config.trace_autograd_ops}",
-            explanation=(
-                "Attempted to call `torch.autograd.grad` with config "
-                "`torch._dynamo.config.trace_autograd_ops` set to `False`."
-            ),
-            hints=[
-                "Change `torch._dynamo.config.trace_autograd_ops` to `True`.",
-            ],
-            skip_frame=skip_frame,
-            preserve_skip_frame_after_inline=skip_frame,
-            apply_to_code=not skip_frame,
-        )
-
-    # Graph break if we detected on a previous attempt that autograd.grad
-    # consumed grad_fns of returned tensors. This gives better compile
-    # coverage than failing the entire compile.
-    if tx.speculation_log.graph_break_on_autograd_grad:
-        leaked = tx.speculation_log.autograd_grad_leaked_tensors
-        leaked_str = ", ".join(leaked) if leaked else "unknown"
-        unimplemented(
-            gb_type="autograd.grad consumed returned tensor's grad_fn",
-            context=f"Leaked output tensors: {leaked_str}",
-            explanation=(
-                "torch.autograd.grad() consumes grad_fns that are needed by tensors "
-                "returned from this compiled function. This would cause 'backward "
-                "through graph a second time' errors.\n"
-                f"  The following returned tensors have consumed grad_fns: {leaked_str}"
-            ),
-            hints=[
-                f"Detach the problematic tensor(s) before returning: e.g. `{leaked[0]}.detach()`"
-                if leaked
-                else "Call .detach() on the tensor before returning.",
-                "If you need to backward through the returned tensor, use retain_graph=True in autograd.grad().",
-            ],
-        )
-
-    # Graph break if compiled_autograd is enabled.
-    # Compiled autograd has limitations (e.g., view_fn in CopySlices)
-    # that would cause errors during fake tensor execution.
-    if compiled_autograd.compiled_autograd_enabled:
-        unimplemented(
-            gb_type="autograd.grad with compiled autograd",
-            context="compiled_autograd is currently enabled",
-            explanation=(
-                "torch.autograd.grad() inside torch.compile is not supported when "
-                "compiled autograd is enabled. These two features have conflicting "
-                "requirements for how the autograd graph is traced."
-            ),
-            hints=[
-                "Disable compiled autograd by removing the compiled_autograd context manager.",
-                "Or move the autograd.grad() call outside the torch.compile region.",
-                "Or restructure your code so autograd.grad() and compiled_autograd don't overlap.",
-            ],
-        )
+    _graph_break_if_tracing_disabled(tx, args, kwargs)
 
     inputs_var = args[1] if len(args) >= 2 else kwargs.get("inputs")
     inputs_mapping_keys = None
@@ -415,6 +351,82 @@ def handle_autograd_grad(self, tx: "InstructionTranslatorBase", *args, **kwargs)
         items = dict(zip(inputs_mapping_keys, result.items, strict=True))
         return result_type(items)
     return result
+
+
+def _graph_break_if_tracing_disabled(
+    tx: "InstructionTranslatorBase",
+    args: tuple[VariableTracker, ...],
+    kwargs: dict[str, VariableTracker],
+) -> None:
+    """Graph break if the config, an earlier attempt or compiled autograd rules out
+    tracing this call of torch.autograd.grad."""
+    from .. import compiled_autograd, config
+    from .tensor import _contains_graph_intermediate
+
+    if not config.trace_autograd_ops:
+        inputs = args[1] if len(args) >= 2 else kwargs.get("inputs")
+        skip_frame = (
+            _contains_graph_intermediate(inputs) or tx.has_live_graph_intermediate()
+        )
+        # AOTAutograd does not preserve relationships between outputs of
+        # a compiled prefix. Skip this invocation if eager grad targets an
+        # intermediate or another differentiable intermediate stays live.
+        unimplemented(
+            gb_type="using `torch.autograd.grad` with `torch._dynamo.config.trace_autograd_ops=False`",
+            context=f"trace_autograd_ops={config.trace_autograd_ops}",
+            explanation=(
+                "Attempted to call `torch.autograd.grad` with config "
+                "`torch._dynamo.config.trace_autograd_ops` set to `False`."
+            ),
+            hints=[
+                "Change `torch._dynamo.config.trace_autograd_ops` to `True`.",
+            ],
+            skip_frame=skip_frame,
+            preserve_skip_frame_after_inline=skip_frame,
+            apply_to_code=not skip_frame,
+        )
+
+    # Graph break if we detected on a previous attempt that autograd.grad
+    # consumed grad_fns of returned tensors. This gives better compile
+    # coverage than failing the entire compile.
+    if tx.speculation_log.graph_break_on_autograd_grad:
+        leaked = tx.speculation_log.autograd_grad_leaked_tensors
+        leaked_str = ", ".join(leaked) if leaked else "unknown"
+        unimplemented(
+            gb_type="autograd.grad consumed returned tensor's grad_fn",
+            context=f"Leaked output tensors: {leaked_str}",
+            explanation=(
+                "torch.autograd.grad() consumes grad_fns that are needed by tensors "
+                "returned from this compiled function. This would cause 'backward "
+                "through graph a second time' errors.\n"
+                f"  The following returned tensors have consumed grad_fns: {leaked_str}"
+            ),
+            hints=[
+                f"Detach the problematic tensor(s) before returning: e.g. `{leaked[0]}.detach()`"
+                if leaked
+                else "Call .detach() on the tensor before returning.",
+                "If you need to backward through the returned tensor, use retain_graph=True in autograd.grad().",
+            ],
+        )
+
+    # Graph break if compiled_autograd is enabled.
+    # Compiled autograd has limitations (e.g., view_fn in CopySlices)
+    # that would cause errors during fake tensor execution.
+    if compiled_autograd.compiled_autograd_enabled:
+        unimplemented(
+            gb_type="autograd.grad with compiled autograd",
+            context="compiled_autograd is currently enabled",
+            explanation=(
+                "torch.autograd.grad() inside torch.compile is not supported when "
+                "compiled autograd is enabled. These two features have conflicting "
+                "requirements for how the autograd graph is traced."
+            ),
+            hints=[
+                "Disable compiled autograd by removing the compiled_autograd context manager.",
+                "Or move the autograd.grad() call outside the torch.compile region.",
+                "Or restructure your code so autograd.grad() and compiled_autograd don't overlap.",
+            ],
+        )
 
 
 @register(torch._functorch.eager_transforms._set_tensor_requires_grad)
