@@ -20,6 +20,10 @@ try:
         test_ctx_manager_user_defined,
         test_dataclasses,
         test_decorators,
+        test_decorators_disable,
+        test_decorators_graph_break,
+        test_decorators_nonstrict_trace,
+        test_decorators_set_stance,
         test_dicts,
         test_dicts_canonical_graph,
         test_dicts_dunder_dict,
@@ -100,6 +104,10 @@ except ImportError:
     import test_ctx_manager_user_defined
     import test_dataclasses
     import test_decorators
+    import test_decorators_disable
+    import test_decorators_graph_break
+    import test_decorators_nonstrict_trace
+    import test_decorators_set_stance
     import test_dicts
     import test_dicts_canonical_graph
     import test_dicts_dunder_dict
@@ -207,6 +215,10 @@ tests = [
     test_ctx_manager_functorch.FunctorchCtxManagerTests,
     test_dataclasses.DataclassTests,
     test_decorators.DecoratorTests,
+    test_decorators_nonstrict_trace.NonstrictTraceTests,
+    test_decorators_set_stance.SetStanceTests,
+    test_decorators_graph_break.GraphBreakDecoratorTests,
+    test_decorators_disable.DisableTests,
     test_dicts.DictTests,
     test_dicts_canonical_graph.CanonicalGraphTests,
     test_dicts_dunder_dict.DunderDictTests,
